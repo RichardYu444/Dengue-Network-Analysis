@@ -8,9 +8,9 @@ It depends on nothing from HPVsim: only numpy and scipy.
 
 Time unit: the internal timestep is one **week** (originally one month). Every
 duration input (``D_mean``, ``D_mean_short``, ``D_mean_long``) and every step
-index (``t``, ``rel_week``, burn-in lengths) is in weeks. ``mean_partners_per_year``
-is still a per-*year* count: it is measured over a 52-week window
-(``_OBS_WINDOW_WEEKS``), not 12 steps. Output snapshots are unions over
+index (``t``, ``rel_week``, burn-in lengths) is in weeks. The partner target is
+``mean_partners_per_month``, a per-*month* distinct-partner count, where a month is
+4 weeks (``_OBS_WINDOW_WEEKS``). Output snapshots are unions over
 ``WEEKS_PER_STEP`` weeks (default 3).
 
 Closed population: if you pass no ``extra_deaths_*`` / ``extra_births_*``, the
@@ -112,9 +112,9 @@ ENTRY_BIRTH = 1   # externally supplied entry (a.k.a. "birth")
 EDGE_SHORT = 0    # casual tie, mean duration D_mean_short
 EDGE_LONG  = 1    # steady tie, mean duration D_mean_long
 
-# One observation year (52 weekly steps): relates the yearly distinct-partner
+# One observation month (4 weekly steps): relates the monthly distinct-partner
 # count to the momentary number of partners a node holds at any instant.
-_OBS_WINDOW_WEEKS = 52.0
+_OBS_WINDOW_WEEKS = 4.0
 
 # Internal weekly substeps per emitted output step: output unit of time = 3 weeks.
 WEEKS_PER_STEP = 3
@@ -340,7 +340,7 @@ def interpretable_to_params(user_params, nU, nV=None):
     Convert interpretable survey statistics into runtime parameters.
 
     Recognised keys (besides the age/community block below) match the simple
-    toy: ``mean_partners_per_year``, ``gamma_shape`` (+ per-side
+    toy: ``mean_partners_per_month``, ``gamma_shape`` (+ per-side
     ``gamma_shape_U`` / ``gamma_shape_V``), ``D_mean`` (+ ``D_mean_short`` /
     ``D_mean_long``), ``pi_long`` (a.k.a. ``frac_long``). **No** ``tau`` — this
     model has no natural demography.
@@ -399,13 +399,13 @@ def interpretable_to_params(user_params, nU, nV=None):
         raise ValueError(f"effective mean duration {D_mean_eff:.3f} <= 1")
     q_eff = 1.0 / D_mean_eff
 
-    k_year = float(user_params.get("mean_partners_per_year",
+    k_month = float(user_params.get("mean_partners_per_month",
                                    user_params.get("k_mean", 0.0)))
-    if k_year <= 0:
-        raise ValueError("mean_partners_per_year must be > 0")
+    if k_month <= 0:
+        raise ValueError("mean_partners_per_month must be > 0")
 
     scale_obs = 1.0 + _OBS_WINDOW_WEEKS * q_eff
-    k_snap = k_year / scale_obs
+    k_snap = k_month / scale_obs
 
     N_eff = float(np.sqrt(NU * NV))
     rho = k_snap / N_eff
@@ -454,7 +454,7 @@ def interpretable_to_params(user_params, nU, nV=None):
 
     print("Interpretable -> runtime parameters  [age+community bipartite dcSBM]")
     print(f"  N_U={NU}  N_V={NV}")
-    print(f"  partners/yr = {k_year}  ->  momentary mean degree k_snap = {k_snap:.4f}")
+    print(f"  partners/mo = {k_month}  ->  momentary mean degree k_snap = {k_snap:.4f}")
     print(f"  Gamma shape: U={shape_U}  V={shape_V}   theta_floor={theta_floor}"
           f"  (CV_U={(1-theta_floor)/np.sqrt(shape_U):.2f})")
     print(f"  durations: short={D_short} (q={q_short:.4f}), "
@@ -489,7 +489,7 @@ def interpretable_to_params(user_params, nU, nV=None):
         "D_mean_short":  D_short,
         "D_mean_long":   D_long,
         "D_mean_eff":    D_mean_eff,
-        "mean_partners_per_year": k_year,
+        "mean_partners_per_month": k_month,
         "k_snap":        k_snap,
     }
 
@@ -1111,14 +1111,13 @@ def simulate(model, params, T, *,
 
 def _measure_burnin(cal_model, params, burn_weeks, window, seed, exclude_singles=False):
     """
-    Burn in, then measure yearly distinct partners, standing long-fraction, and the fraction of
+    Burn in, then measure monthly (4-week) distinct partners, standing long-fraction, and the fraction of
     active people who held no partnership at all during the measurement window.
 
-    ``exclude_singles`` switches what the returned ``k_year`` means. False (the default, and the
+    ``exclude_singles`` switches what the returned ``k_month`` means. False (the default, and the
     historical behaviour) averages the distinct-partner count over EVERYONE active in the window,
     zeros included. True averages over only those with at least one partner -- the Natsal
-    convention the project's own harnesses use (see
-    calibrate_default_poisson.pooled_mean_degree_excl_singles). ``p_single`` is returned either
+    "excluding singles" convention. ``p_single`` is returned either
     way, so the two relate as k_incl = k_excl * (1 - p_single).
     """
     rng = np.random.default_rng(seed)
@@ -1147,9 +1146,9 @@ def _measure_burnin(cal_model, params, burn_weeks, window, seed, exclude_singles
     p_single = float(sum(1 for c in counts if c == 0) / n_active) if n_active else 0.0
     if exclude_singles:
         counts = [c for c in counts if c >= 1]
-    k_year = float(np.mean(counts)) if counts else 0.0
+    k_month = float(np.mean(counts)) if counts else 0.0
     f_long = float(np.mean(long_frac)) if long_frac else 0.0
-    return k_year, f_long, p_single
+    return k_month, f_long, p_single
 
 
 # Guards for the exclude_singles root-find in calibrate() below. The excluding-singles mean
@@ -1160,30 +1159,27 @@ _EXCL_MAX_STEP = 5.0
 _EXCL_SLOPE_BOUNDS = (0.05, 1.0)
 
 
-def calibrate(model, params, *, n_cal=2500, burn_weeks=None, window=52,
+def calibrate(model, params, *, n_cal=2500, burn_weeks=None, window=4,
               max_iters=6, tol=0.03, seed=12345, verbose=True, exclude_singles=False):
     """
     Tune ``rho`` and ``p_form_long`` so the realised network matches the inputs.
 
     The mixing structure preserves the mean degree, so the same rescaling of
-    ``rho`` (to the yearly-partner target) and odds-ratio nudge of
+    ``rho`` (to the monthly-partner target) and odds-ratio nudge of
     ``p_form_long`` (to the standing long-fraction) used by the simple toy still
     apply. Returns a new params dict.
 
-    ``exclude_singles`` changes what ``params['mean_partners_per_year']`` is taken to MEAN, and
+    ``exclude_singles`` changes what ``params['mean_partners_per_month']`` is taken to MEAN, and
     therefore what rho is fitted to:
 
-        False  (default, and what this function has always done) the mean annual distinct-partner
+        False  (default, and what this function has always done) the mean monthly distinct-partner
                count over everyone active in the window, people with zero partners included.
         True   the mean over only those with at least one partner -- the "excluding singles"
-               convention of the project's Natsal targets
-               (calibrate_default_poisson.TARGETS['mean_degree_annual'] and
-               pooled_mean_degree_excl_singles).
+               convention (as used for Natsal-style survey targets).
 
     The two differ by the single fraction (k_incl = k_excl * (1 - p_single)), which is not a
     constant -- it moves with rho -- so one cannot be converted into the other after the fact and
-    the wanted one has to be targeted directly. From HPVsim, switch conventions with
-    ``community_pars['calibrate_kwargs'] = dict(exclude_singles=True)``.
+    the wanted one has to be targeted directly: pass ``exclude_singles=True`` here.
 
     Targeting the excluding-singles mean is a harder root-find than the default. It is bounded
     below by 1.0 (anyone with a partner has at least one), and it responds sub-linearly and only
@@ -1196,13 +1192,13 @@ def calibrate(model, params, *, n_cal=2500, burn_weeks=None, window=52,
     numerics are deliberately untouched, including the order in which rho and p_form_long are
     updated relative to the convergence check.
     """
-    target_k = params["mean_partners_per_year"]
+    target_k = params["mean_partners_per_month"]
     target_f = params.get("frac_long_target", 0.0)
     k_snap = params["k_snap"]
 
     if exclude_singles and target_k < 1.0:
         raise ValueError(
-            f"mean_partners_per_year={target_k} is unreachable with exclude_singles=True: a mean "
+            f"mean_partners_per_month={target_k} is unreachable with exclude_singles=True: a mean "
             f"taken over people who have at least one partner cannot fall below 1.0")
 
     ratio = model["nV_init"] / model["nU_init"]
@@ -1221,7 +1217,7 @@ def calibrate(model, params, *, n_cal=2500, burn_weeks=None, window=52,
         print("-" * 64)
         convention = "excluding singles" if exclude_singles else "including singles"
         print(f"calibrate: size {nU_cal}+{nV_cal}, burn={burn_weeks} wk, "
-              f"targets: partners/yr={target_k} ({convention}), long-frac={target_f}")
+              f"targets: partners/mo={target_k} ({convention}), long-frac={target_f}")
 
     k_real = f_real = None
     prev = None  # (log rho, k_real) of the previous iteration, for the secant slope
@@ -1262,7 +1258,7 @@ def calibrate(model, params, *, n_cal=2500, burn_weeks=None, window=52,
                 abs(f_real - target_f) <= tol)
         if verbose:
             extra = f", single-frac={s_real:.3f}" if exclude_singles else ""
-            print(f"  iter {it}: partners/yr={k_real:.3f}, long-frac={f_real:.3f}{extra}"
+            print(f"  iter {it}: partners/mo={k_real:.3f}, long-frac={f_real:.3f}{extra}"
                   f"  ->  p_form_long={cp['p_form_long']:.3f}")
         if ok_k and ok_f:
             break
@@ -1274,10 +1270,10 @@ def calibrate(model, params, *, n_cal=2500, burn_weeks=None, window=52,
         cp["rho"] = best[1]
         k_real = best[2]
         if best[0] > tol:
-            print(f"WARNING: calibrate(exclude_singles=True) finished at partners/yr="
+            print(f"WARNING: calibrate(exclude_singles=True) finished at partners/mo="
                   f"{best[2]:.3f} against a target of {target_k} "
                   f"({100 * best[0]:.1f}% off, tol {100 * tol:.0f}%) after {max_iters} iterations. "
-                  f"Raise max_iters, or move mean_partners_per_year toward what is reachable.")
+                  f"Raise max_iters, or move mean_partners_per_month toward what is reachable.")
 
     c = cp["rho"] / rho_analytic_cal
     out = dict(params)
@@ -1309,7 +1305,7 @@ __all__ = [
 
 if __name__ == "__main__":
     user_params = {
-        "mean_partners_per_year": 2.0,
+        "mean_partners_per_month": 0.5,
         "gamma_shape":            1.5,
         "D_mean_short":           2.0,
         "D_mean_long":            36.0,
