@@ -1,0 +1,15 @@
+{
+    "network": {
+        "seed": 42,
+        "n_humans": 1000,
+        "n_mosquitoes": 500,
+        "degree_h_to_m": "poisson",
+        "degree_param_h_to_m": 2.0,
+        "weight_h_to_m": "poisson",
+        "weight_param_h_to_m": 1.0,
+        "degree_m_to_h": "poisson",
+        "degree_param_m_to_h": 3.0,
+        "weight_m_to_h": "poisson",
+        "weight_param_m_to_h": 1.0
+    }
+  }
