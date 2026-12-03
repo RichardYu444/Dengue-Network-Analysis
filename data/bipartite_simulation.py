@@ -4,7 +4,6 @@ import json
 
 import networkx as nx
 import numpy as np
-import pandas as pd
 
 
 with open("config.json", "r") as f:
