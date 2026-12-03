@@ -16,11 +16,14 @@ index (``t``, ``rel_week``, burn-in lengths) is in weeks. The partner target is
 Closed population: if you pass no ``extra_deaths_*`` / ``extra_births_*``, the
 network runs on the initial population alone, with no deaths and no births.
 
-A bipartite temporal sexual-contact network with **age mixing**, **community
-mixing**, and **fully external demography**. It is the successor of
+No age structure: the original model's ages, age bands and age-mixing matrix
+have been removed. Partner choice depends only on propensity and community.
+
+A bipartite temporal sexual-contact network with **community mixing** and
+**fully external demography**. It is the successor of
 ``simple_bipartite_network_model.py`` and keeps the same input/output contract
 a coupled disease simulation expects, so it plugs into the epidemic driver
-wherever a contact network is expected — but with three deliberate changes.
+wherever a contact network is expected — but with two deliberate changes.
 
 What changed relative to the simple bipartite toy
 -------------------------------------------------
@@ -30,14 +33,7 @@ What changed relative to the simple bipartite toy
    so. (No migration either — same closed-except-for-external-turnover idea, but
    now the turnover itself is external.)
 
-2. **Age mixing (banded).** Every individual carries a **static age**. Ageing is
-   NOT simulated here — it is assumed handled outside and fed in; the network
-   only decides *who partners whom* given the ages it is handed. Age enters
-   through a **band × band age-mixing matrix** ``A``: an age is binned into one
-   of ``n_bands`` bands only to look up ``A[band_man, band_woman]``, which
-   multiplies the propensity of a candidate man–woman tie.
-
-3. **Four communities + community mixing.** Every individual belongs to one of
+2. **Four communities + community mixing.** Every individual belongs to one of
    ``n_communities`` (default 4) communities. A **community × community mixing
    matrix** ``C`` multiplies the propensity of a candidate tie by
    ``C[comm_man, comm_woman]``, so partnerships are (by default) mostly
@@ -46,26 +42,25 @@ What changed relative to the simple bipartite toy
 Everything else is retained: Gamma "partner propensity" heterogeneity, the two
 partnership types (short / long) with their own durations, the sparse
 degree-corrected sampler, empirical ``calibrate``, and the 3-weekly integrated
-snapshot. The epidemic output additionally exposes each active node's **age**
-(``node_ages_list``) and **community** (``node_comm_list``).
+snapshot. The epidemic output additionally exposes each active node's
+**community** (``node_comm_list``).
 
 The model as an ERGM
 --------------------
 Cross-sectionally this is a **degree-corrected stochastic block model** (dcSBM):
 the per-dyad edge probability is
 
-    p_uv  ≈  scale · θ_u · φ_v · C[c_u, c_v] · A[b_u, b_v],
+    p_uv  ≈  scale · θ_u · φ_v · C[c_u, c_v],
 
-i.e. the sparse dyad-independent ERGM of the simple toy with two extra
-*dyad-independent* factors (community and age-band main effects / mixing). Being
+i.e. the sparse dyad-independent ERGM of the simple toy with one extra
+*dyad-independent* factor (community main effects / mixing). Being
 dyad-independent, it is sampled directly with no MCMC.
 
 Efficient sampling (why it stays O(#edges))
 -------------------------------------------
-The mixing factors are constant within a *block pair*, where a block is a
-(community, age-band) stratum: for a man in block ``g`` and a woman in block
-``h`` the weight ``W[g,h] = C[c_g,c_h]·A[b_g,b_h]`` is the same for every dyad in
-that block pair. So we (i) draw the total number of candidate ties as one
+The mixing factor is constant within a *block pair*, where a block is a
+community: for a man in block ``g`` and a woman in block ``h`` the weight
+``W[g,h] = C[g,h]`` is the same for every dyad in that block pair. So we (i) draw the total number of candidate ties as one
 Poisson (identical to the simple toy — the mean degree is therefore unchanged by
 the mixing structure), (ii) split them across block pairs with a single
 multinomial using probabilities ∝ ``W[g,h]·S_U^g·S_V^h`` (block propensity
@@ -74,7 +69,7 @@ Poisson–multinomial thinning of the dcSBM; no rejection sampling, no dense
 matrix, cost ~ ``O(n_blocks² + #candidates)``.
 
 Because the *total* candidate count is drawn exactly as in the single-block toy,
-adding age/community mixing reshapes *where* edges go without changing the
+adding community mixing reshapes *where* edges go without changing the
 overall mean degree — the interpretable inputs keep their meaning and
 ``calibrate`` still applies.
 
@@ -84,9 +79,9 @@ Demography API (external only)
   ``network_step`` (or ``..._by_week`` dicts to ``simulate``). Dead nodes and
   their incident edges are removed; they are NOT replaced.
 * Births / entries: pass ``births_U`` / ``births_V`` dicts, each with explicit
-  per-entrant ``"age"`` and ``"comm"`` arrays (and optional ``"theta"``). The
-  model assigns fresh UIDs and places them. Entrants ALWAYS carry a
-  caller-supplied age and community — ageing/entry demographics live outside.
+  a per-entrant ``"comm"`` array (and optional ``"theta"``). The model
+  assigns fresh UIDs and places them. Entrants ALWAYS carry a caller-supplied
+  community — entry demographics live outside.
 
 Public API
 ----------
@@ -122,12 +117,8 @@ WEEKS_PER_STEP = 3
 # Canonical-key base for vectorised (U,V) edge de-duplication: (u, v) -> u*KEY+v.
 _KEY = np.int64(1) << 33
 
-# ---- Age / community structural defaults --------------------------------
+# ---- Community structural defaults --------------------------------------
 DEFAULT_N_COMMUNITIES = 4
-# Internal band boundaries (upper-exclusive). Natsal-like 6 bands over 16-74:
-#   [16,25) [25,35) [35,45) [45,55) [55,65) [65,74]
-DEFAULT_AGE_BAND_EDGES = (25.0, 35.0, 45.0, 55.0, 65.0)
-DEFAULT_AGE_RANGE = (16.0, 74.0)
 
 
 # =====================================================================
@@ -177,57 +168,14 @@ def _sample_side_theta(n, shape, rng, floor=0.0, exact_mean_one=False):
 
 
 # =====================================================================
-# Age / community helpers
+# Community helpers
 # =====================================================================
-
-def _age_to_band(ages, band_edges):
-    """Bin continuous ages into band indices 0..n_bands-1 (upper-exclusive edges)."""
-    ages = np.asarray(ages, dtype=float)
-    band = np.searchsorted(np.asarray(band_edges, dtype=float), ages, side="right")
-    return band.astype(np.int64)
-
-
-def _block_of(comm, band, n_bands):
-    """Combined stratum id: block = community * n_bands + age_band."""
-    return (np.asarray(comm, dtype=np.int64) * int(n_bands)
-            + np.asarray(band, dtype=np.int64))
-
-
-def _band_centers(band_edges, age_range):
-    """Representative age at the centre of each band (for the default kernel)."""
-    lo = np.array([age_range[0], *band_edges], dtype=float)
-    hi = np.array([*band_edges, age_range[1]], dtype=float)
-    return 0.5 * (lo + hi)
-
-
-def default_age_mixing(band_edges, age_range, sigma=8.0, male_older=2.0):
-    """Assortative age-mixing matrix A[band_man, band_woman].
-
-    Built from a Gaussian on the age gap with a male-older offset: a man of age
-    ``a`` prefers a woman of age ``a - male_older``, with spread ``sigma`` years.
-    Relative weights only; the absolute scale is irrelevant (normalised away in
-    the sampler).
-    """
-    c = _band_centers(band_edges, age_range)
-    diff = c[:, None] - c[None, :] - float(male_older)   # man(row) - woman(col)
-    A = np.exp(-0.5 * (diff / float(sigma)) ** 2)
-    return A
-
 
 def default_community_mixing(n_comm, off_diagonal=0.1):
     """Assortative community-mixing matrix C: 1 on the diagonal, small off-diagonal."""
     C = np.full((n_comm, n_comm), float(off_diagonal), dtype=float)
     np.fill_diagonal(C, 1.0)
     return C
-
-
-def _build_W_block(C, A):
-    """Combined block-weight matrix W[g,h] = C[c_g,c_h]*A[b_g,b_h] = kron(C, A).
-
-    With block id g = comm*n_bands + band, the Kronecker product indexes exactly
-    as required.
-    """
-    return np.kron(np.asarray(C, float), np.asarray(A, float))
 
 
 # =====================================================================
@@ -300,7 +248,7 @@ def _build_epidemic_snapshot(edges_u, edges_v, edges_type, active_U, active_V,
 
 def _epi_snapshot_tuple(snap, v_offset):
     """Convert one raw snapshot to
-    ``(adj, adj_type, active_nodes, node_types, entry_kind, node_ages, node_comm)``.
+    ``(adj, adj_type, active_nodes, node_types, entry_kind, node_comm)``.
 
     The per-node attribute arrays are aligned row-for-row with ``active_nodes`` =
     [sorted U ids, sorted V ids].
@@ -315,20 +263,17 @@ def _epi_snapshot_tuple(snap, v_offset):
     v_ids = sorted(av.keys())
     n = len(u_ids) + len(v_ids)
     entry_kind = np.empty(n, dtype=np.int8)
-    node_ages = np.empty(n, dtype=float)
     node_comm = np.empty(n, dtype=np.int16)
     for i, u in enumerate(u_ids):
         info = au[u]
         entry_kind[i] = info.get("entry", ENTRY_INIT)
-        node_ages[i] = info.get("age", np.nan)
         node_comm[i] = info.get("comm", -1)
     for j, v in enumerate(v_ids):
         info = av[v]
         k = len(u_ids) + j
         entry_kind[k] = info.get("entry", ENTRY_INIT)
-        node_ages[k] = info.get("age", np.nan)
         node_comm[k] = info.get("comm", -1)
-    return adj, adj_type, active_nodes, node_types, entry_kind, node_ages, node_comm
+    return adj, adj_type, active_nodes, node_types, entry_kind, node_comm
 
 
 # =====================================================================
@@ -339,21 +284,16 @@ def interpretable_to_params(user_params, nU, nV=None):
     """
     Convert interpretable survey statistics into runtime parameters.
 
-    Recognised keys (besides the age/community block below) match the simple
+    Recognised keys (besides the community block below) match the simple
     toy: ``mean_partners_per_month``, ``gamma_shape`` (+ per-side
     ``gamma_shape_U`` / ``gamma_shape_V``), ``D_mean`` (+ ``D_mean_short`` /
     ``D_mean_long``), ``pi_long`` (a.k.a. ``frac_long``). **No** ``tau`` — this
     model has no natural demography.
 
-    Age / community keys (all optional; sensible defaults supplied):
+    Community keys (all optional; sensible defaults supplied):
         ``n_communities``      : number of communities (default 4).
-        ``age_band_edges``     : upper-exclusive band boundaries.
-        ``age_range``          : (min, max) supported age, for defaults/init.
-        ``age_mixing``         : (n_bands x n_bands) matrix A[band_man,band_woman].
         ``community_mixing``   : (n_comm x n_comm) matrix C.
-        ``age_sigma`` / ``age_male_older`` : shape the default age kernel.
         ``community_off_diag`` : off-diagonal weight of the default C.
-        ``init_age_range``     : (min,max) for sampling INITIAL ages (default age_range).
         ``community_probs``    : community proportions for the INITIAL population.
     """
     if nV is None:
@@ -410,24 +350,10 @@ def interpretable_to_params(user_params, nU, nV=None):
     N_eff = float(np.sqrt(NU * NV))
     rho = k_snap / N_eff
 
-    # ---- age / community structure ----
+    # ---- community structure ----
     n_comm = int(user_params.get("n_communities", DEFAULT_N_COMMUNITIES))
     if n_comm < 1:
         raise ValueError("n_communities must be >= 1")
-    band_edges = tuple(float(x) for x in
-                       user_params.get("age_band_edges", DEFAULT_AGE_BAND_EDGES))
-    age_range = tuple(float(x) for x in
-                      user_params.get("age_range", DEFAULT_AGE_RANGE))
-    n_bands = len(band_edges) + 1
-
-    A = user_params.get("age_mixing")
-    if A is None:
-        A = default_age_mixing(band_edges, age_range,
-                               sigma=float(user_params.get("age_sigma", 8.0)),
-                               male_older=float(user_params.get("age_male_older", 2.0)))
-    A = np.asarray(A, dtype=float)
-    if A.shape != (n_bands, n_bands):
-        raise ValueError(f"age_mixing must be {n_bands}x{n_bands}, got {A.shape}")
 
     C = user_params.get("community_mixing")
     if C is None:
@@ -436,14 +362,13 @@ def interpretable_to_params(user_params, nU, nV=None):
     C = np.asarray(C, dtype=float)
     if C.shape != (n_comm, n_comm):
         raise ValueError(f"community_mixing must be {n_comm}x{n_comm}, got {C.shape}")
-    if np.any(A < 0) or np.any(C < 0):
-        raise ValueError("mixing matrices must be non-negative")
+    if np.any(C < 0):
+        raise ValueError("community_mixing must be non-negative")
 
-    W_block = _build_W_block(C, A)
-    n_blocks = n_comm * n_bands
+    # Blocks are communities: the block-pair weight matrix is C itself.
+    W_block = C
+    n_blocks = n_comm
 
-    init_age_range = tuple(float(x) for x in
-                           user_params.get("init_age_range", age_range))
     comm_probs = user_params.get("community_probs")
     if comm_probs is None:
         comm_probs = np.full(n_comm, 1.0 / n_comm)
@@ -452,15 +377,14 @@ def interpretable_to_params(user_params, nU, nV=None):
         raise ValueError(f"community_probs must have length {n_comm}")
     comm_probs = comm_probs / comm_probs.sum()
 
-    print("Interpretable -> runtime parameters  [age+community bipartite dcSBM]")
+    print("Interpretable -> runtime parameters  [community bipartite dcSBM]")
     print(f"  N_U={NU}  N_V={NV}")
     print(f"  partners/mo = {k_month}  ->  momentary mean degree k_snap = {k_snap:.4f}")
     print(f"  Gamma shape: U={shape_U}  V={shape_V}   theta_floor={theta_floor}"
           f"  (CV_U={(1-theta_floor)/np.sqrt(shape_U):.2f})")
     print(f"  durations: short={D_short} (q={q_short:.4f}), "
           f"long={D_long} (q={q_long:.4f}); standing long-frac target={frac_long}")
-    print(f"  communities={n_comm}, age bands={n_bands} (edges={band_edges}); "
-          f"blocks={n_blocks}")
+    print(f"  communities={n_comm} (blocks={n_blocks})")
     print(f"  rho={rho:.6e}  (should be << 1)")
 
     return {
@@ -474,16 +398,11 @@ def interpretable_to_params(user_params, nU, nV=None):
         "q_long":        q_long,
         "p_form_long":   p_form_long,
         "frac_long_target": frac_long,
-        # age / community
+        # community
         "n_communities": n_comm,
-        "n_bands":       n_bands,
         "n_blocks":      n_blocks,
-        "age_band_edges": np.asarray(band_edges, dtype=float),
-        "age_range":     np.asarray(age_range, dtype=float),
-        "A_age":         A,
         "C_comm":        C,
         "W_block":       W_block,
-        "init_age_range": np.asarray(init_age_range, dtype=float),
         "community_probs": comm_probs,
         # provenance
         "D_mean_short":  D_short,
@@ -510,24 +429,20 @@ def build_model(nU, nV=None):
 # =====================================================================
 
 def _sample_init_attributes(n, params, rng):
-    """Sample (age, community) for the INITIAL population of one side."""
-    lo, hi = params["init_age_range"]
-    ages = rng.uniform(lo, hi, size=n)
+    """Sample the community of each node in the INITIAL population of one side."""
     comm = rng.choice(params["n_communities"], size=n, p=params["community_probs"])
-    return ages.astype(float), comm.astype(np.int16)
+    return comm.astype(np.int16)
 
 
 def init_network_state(model, params, rng):
-    """Build the t=0 network state: propensities, ages, communities, initial edges.
+    """Build the t=0 network state: propensities, communities, initial edges.
 
-    Optional per-side initial attributes may be supplied in ``params`` as
-    ``init_ages_U`` / ``init_comm_U`` (and ``..._V``); otherwise they are sampled
-    from ``init_age_range`` and ``community_probs``.
+    Optional per-side initial communities may be supplied in ``params`` as
+    ``init_comm_U`` / ``init_comm_V``; otherwise they are sampled from
+    ``community_probs``.
     """
     NU = model["nU_init"]
     NV = model["nV_init"]
-    band_edges = params["age_band_edges"]
-    n_bands = params["n_bands"]
 
     floor = params.get("theta_floor", 0.0)
     theta_U = _sample_side_theta(NU, params["gamma_shape_U"], rng,
@@ -535,35 +450,26 @@ def init_network_state(model, params, rng):
     theta_V = _sample_side_theta(NV, params["gamma_shape_V"], rng,
                                  floor=floor, exact_mean_one=True)
 
-    if params.get("init_ages_U") is not None and params.get("init_comm_U") is not None:
-        age_U = np.asarray(params["init_ages_U"], float)
+    if params.get("init_comm_U") is not None:
         comm_U = np.asarray(params["init_comm_U"], np.int16)
     else:
-        age_U, comm_U = _sample_init_attributes(NU, params, rng)
-    if params.get("init_ages_V") is not None and params.get("init_comm_V") is not None:
-        age_V = np.asarray(params["init_ages_V"], float)
+        comm_U = _sample_init_attributes(NU, params, rng)
+    if params.get("init_comm_V") is not None:
         comm_V = np.asarray(params["init_comm_V"], np.int16)
     else:
-        age_V, comm_V = _sample_init_attributes(NV, params, rng)
-
-    band_U = _age_to_band(age_U, band_edges)
-    band_V = _age_to_band(age_V, band_edges)
+        comm_V = _sample_init_attributes(NV, params, rng)
 
     state = {
         "u_uid":      np.arange(NU, dtype=np.int64),
         "u_theta":    np.ascontiguousarray(theta_U, dtype=float),
         "u_entry":    np.full(NU, ENTRY_INIT, dtype=np.int8),
-        "u_age":      np.ascontiguousarray(age_U, dtype=float),
         "u_comm":     np.ascontiguousarray(comm_U, dtype=np.int16),
-        "u_band":     band_U.astype(np.int64),
-        "u_block":    _block_of(comm_U, band_U, n_bands),
+        "u_block":    comm_U.astype(np.int64),
         "v_uid":      np.arange(NV, dtype=np.int64),
         "v_theta":    np.ascontiguousarray(theta_V, dtype=float),
         "v_entry":    np.full(NV, ENTRY_INIT, dtype=np.int8),
-        "v_age":      np.ascontiguousarray(age_V, dtype=float),
         "v_comm":     np.ascontiguousarray(comm_V, dtype=np.int16),
-        "v_band":     band_V.astype(np.int64),
-        "v_block":    _block_of(comm_V, band_V, n_bands),
+        "v_block":    comm_V.astype(np.int64),
         "edges_u":    np.empty(0, dtype=np.int64),
         "edges_v":    np.empty(0, dtype=np.int64),
         "edges_type": np.empty(0, dtype=np.int8),
@@ -705,8 +611,8 @@ def _record_durations(durations, durations_type, t, edge_birth, edge_type, mask)
 # External demography: deaths (supplied) then births (supplied)
 # =====================================================================
 
-_U_KEYS = ("u_uid", "u_theta", "u_entry", "u_age", "u_comm", "u_band", "u_block")
-_V_KEYS = ("v_uid", "v_theta", "v_entry", "v_age", "v_comm", "v_band", "v_block")
+_U_KEYS = ("u_uid", "u_theta", "u_entry", "u_comm", "u_block")
+_V_KEYS = ("v_uid", "v_theta", "v_entry", "v_comm", "v_block")
 
 
 def _drop_side_nodes(state, side, dead, node_events, t):
@@ -723,18 +629,15 @@ def _drop_side_nodes(state, side, dead, node_events, t):
 def _append_side_births(state, params, side, births, t, node_events, rng):
     """Append externally-supplied entrants to one side.
 
-    ``births`` is a dict with arrays ``"age"`` and ``"comm"`` (required) and an
-    optional ``"theta"`` (else sampled Gamma, mean 1). Fresh UIDs are assigned.
+    ``births`` is a dict with a ``"comm"`` array (required) and an optional
+    ``"theta"`` (else sampled Gamma, mean 1). Fresh UIDs are assigned.
     """
     if births is None:
         return
-    age = np.asarray(births["age"], dtype=float)
     comm = np.asarray(births["comm"], dtype=np.int16)
-    n = int(age.size)
+    n = int(comm.size)
     if n == 0:
         return
-    if comm.size != n:
-        raise ValueError("births 'age' and 'comm' must have equal length")
     n_comm = int(params["n_communities"])
     if np.any(comm < 0) or np.any(comm >= n_comm):
         raise ValueError(f"births 'comm' must be in [0,{n_comm})")
@@ -742,19 +645,18 @@ def _append_side_births(state, params, side, births, t, node_events, rng):
     if side == "U":
         shape = params["gamma_shape_U"]
         uid_key, theta_key, entry_key = "u_uid", "u_theta", "u_entry"
-        age_key, comm_key, band_key, block_key = "u_age", "u_comm", "u_band", "u_block"
+        comm_key, block_key = "u_comm", "u_block"
         next_key = "next_uid_U"
     else:
         shape = params["gamma_shape_V"]
         uid_key, theta_key, entry_key = "v_uid", "v_theta", "v_entry"
-        age_key, comm_key, band_key, block_key = "v_age", "v_comm", "v_band", "v_block"
+        comm_key, block_key = "v_comm", "v_block"
         next_key = "next_uid_V"
 
     theta = births.get("theta")
     theta = (_sample_side_theta(n, shape, rng, floor=params.get("theta_floor", 0.0))
              if theta is None else np.asarray(theta, dtype=float))
-    band = _age_to_band(age, params["age_band_edges"])
-    block = _block_of(comm, band, params["n_bands"])
+    block = comm.astype(np.int64)
 
     start = state[next_key]
     born = np.arange(start, start + n, dtype=np.int64)
@@ -764,9 +666,7 @@ def _append_side_births(state, params, side, births, t, node_events, rng):
     state[theta_key] = np.concatenate([state[theta_key], theta])
     state[entry_key] = np.concatenate([state[entry_key],
                                        np.full(n, ENTRY_BIRTH, dtype=np.int8)])
-    state[age_key]   = np.concatenate([state[age_key], age])
     state[comm_key]  = np.concatenate([state[comm_key], comm])
-    state[band_key]  = np.concatenate([state[band_key], band])
     state[block_key] = np.concatenate([state[block_key], block])
     for uid in born.tolist():
         node_events.append((t, int(uid), side, "birth"))
@@ -820,17 +720,15 @@ def _apply_external_turnover(state, params, rng, t, node_events,
 def build_snapshot(state, model, *, edges_u=None, edges_v=None, edges_type=None):
     """
     Raw snapshot of the current state for the epidemic model, carrying per-node
-    age & community. Supplying edge arrays overrides the live edges (used for the
+    community. Supplying edge arrays overrides the live edges (used for the
     integrated 3-week union). Edges to inactive nodes are dropped.
     """
     u_uid, v_uid = state["u_uid"], state["v_uid"]
 
     active_U = {int(u_uid[i]): {"entry": int(state["u_entry"][i]),
-                                "age": float(state["u_age"][i]),
                                 "comm": int(state["u_comm"][i])}
                 for i in range(u_uid.size)}
     active_V = {int(v_uid[i]): {"entry": int(state["v_entry"][i]),
-                                "age": float(state["v_age"][i]),
                                 "comm": int(state["v_comm"][i])}
                 for i in range(v_uid.size)}
 
@@ -980,20 +878,19 @@ def simulate(model, params, T, *,
     3-week union each period.
 
     Demography is external. ``extra_deaths_*_by_week`` map ``rel_week -> UID
-    array``; ``extra_births_*_by_week`` map ``rel_week -> {"age":..., "comm":...,
+    array``; ``extra_births_*_by_week`` map ``rel_week -> {"comm":...,
     "theta"?:...}``. ``rel_week`` is 1-based from the first emitted week
     (post-burn-in). The burn-in runs with **no** demography.
 
-    Returns the epidemic-model inputs, including the new per-node attribute
-    arrays ``node_ages_list`` and ``node_comm_list`` (aligned with
-    ``active_nodes_list``).
+    Returns the epidemic-model inputs, including the per-node attribute array
+    ``node_comm_list`` (aligned with ``active_nodes_list``).
     """
     if not (0 < params["q_short"] < 1) or not (0 < params["q_long"] < 1):
         raise ValueError("q_short and q_long must be in (0, 1)")
 
     weeks_per_step = int(model.get("weeks_per_step", WEEKS_PER_STEP))
     if base_dir is None:
-        base_dir = os.path.expanduser("~/Downloads/age_community_bipartite_network")
+        base_dir = os.path.expanduser("~/Downloads/erg_network")
     os.makedirs(base_dir, exist_ok=True)
 
     rng = np.random.default_rng(seed)
@@ -1025,16 +922,15 @@ def simulate(model, params, T, *,
     raw_snapshots = [] if keep_raw else None
     adj_list, adj_type_list = [], []
     active_nodes_list, node_types_list, entry_kind_list = [], [], []
-    node_ages_list, node_comm_list = [], []
+    node_comm_list = []
 
     def _ingest(snap):
-        adj, adj_type, an, nt, ek, ages, comm = _epi_snapshot_tuple(snap, v_offset)
+        adj, adj_type, an, nt, ek, comm = _epi_snapshot_tuple(snap, v_offset)
         adj_list.append(adj)
         adj_type_list.append(adj_type)
         active_nodes_list.append(an)
         node_types_list.append(nt)
         entry_kind_list.append(ek)
-        node_ages_list.append(ages)
         node_comm_list.append(comm)
         if keep_raw:
             raw_snapshots.append(snap)
@@ -1098,7 +994,6 @@ def simulate(model, params, T, *,
         "active_nodes_list": active_nodes_list,
         "node_types_list":   node_types_list,
         "entry_kind_list":   entry_kind_list,
-        "node_ages_list":    node_ages_list,
         "node_comm_list":    node_comm_list,
         "change_times":      np.arange(T + 1, dtype=float),
         "epi_v_offset":      v_offset,
@@ -1294,7 +1189,7 @@ __all__ = [
     "interpretable_to_params", "build_model", "init_network_state",
     "build_snapshot", "network_step", "simulate", "calibrate",
     "sample_gamma", "gamma_mean",
-    "default_age_mixing", "default_community_mixing",
+    "default_community_mixing",
     "WEEKS_PER_STEP", "ENTRY_INIT", "ENTRY_BIRTH", "EDGE_SHORT", "EDGE_LONG",
 ]
 
@@ -1311,7 +1206,7 @@ if __name__ == "__main__":
         "D_mean_long":            36.0,
         "pi_long":                0.4,
         "n_communities":          4,
-        # default age bands + assortative age & community mixing
+        # default assortative community mixing
     }
     nU = nV = 2000
     params = interpretable_to_params(user_params, nU, nV)
@@ -1319,10 +1214,9 @@ if __name__ == "__main__":
     params = calibrate(model, params, n_cal=1500, verbose=True)
 
     # External demography demo: kill a few known initial nodes at rel_week 1,
-    # and add entrants at rel_week 2 carrying explicit age & community.
+    # and add entrants at rel_week 2 carrying an explicit community.
     rng0 = np.random.default_rng(0)
-    births = {"age": rng0.uniform(16, 19, size=40),
-              "comm": rng0.integers(0, 4, size=40)}
+    births = {"comm": rng0.integers(0, 4, size=40)}
     out = simulate(model, params, T=8, seed=0,
                    extra_deaths_U_by_week={1: np.arange(10)},
                    extra_births_U_by_week={2: births})
@@ -1331,20 +1225,17 @@ if __name__ == "__main__":
     adj = out["adj_list"][q]
     nt = out["node_types_list"][q]
     comm = out["node_comm_list"][q]
-    ages = out["node_ages_list"][q]
 
     coo = adj.tocoo()
     up = coo.row < coo.col
     i, j = coo.row[up], coo.col[up]
     same_comm = float(np.mean(comm[i] == comm[j])) if i.size else float("nan")
-    age_gap = float(np.mean(np.abs(ages[i] - ages[j]))) if i.size else float("nan")
 
     print(f"\nEmitted {len(out['adj_list'])} 3-week snapshots.")
     print(f"Period-0: {nt.size} nodes ({int((nt==0).sum())} men, "
           f"{int((nt==1).sum())} women), {i.size} edges.")
     print(f"  within-community edge fraction = {same_comm:.2f} "
           f"(vs ~0.25 if mixing were random over 4 communities)")
-    print(f"  mean |age_man - age_woman| on edges = {age_gap:.1f} years")
     print(f"  births recorded: "
           f"{sum(1 for e in out['node_events'] if e[3]=='birth')}, "
           f"extra_deaths: {sum(1 for e in out['node_events'] if e[3]=='extra_death')}")
